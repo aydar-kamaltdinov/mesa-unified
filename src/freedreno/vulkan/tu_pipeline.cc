@@ -4950,20 +4950,34 @@ tu_emit_draw_state(struct tu_cmd_buffer *cmd)
    if (!(cmd->state.pipeline_draw_states & (1u << id)) &&                     \
        (EMIT_STATE(name) || (extra_cond))) {                                  \
       unsigned size = tu6_##name##_size<CHIP>(cmd->device, __VA_ARGS__);      \
-      if (size > 0) {                                                         \
+      if (size > 0 && size <= TU_DEDUP_DYN_MAX_DWORDS) {                      \
+         uint32_t tmp[TU_DEDUP_DYN_MAX_DWORDS];                               \
+         tu_cs_init_external_reserved(&cs, cmd->device, tmp, tmp + size, 0,   \
+                                      false);                                 \
+         tu6_emit_##name<CHIP>(&cs, __VA_ARGS__);                             \
+         bool valid = !!(cmd->state.dynamic_state_cache_valid & (1u << id));  \
+         if (tu_cs_commit_draw_state_cached(                                  \
+                &cmd->sub_cs, &cs, &cmd->state.dynamic_state[id],             \
+                cmd->draw_state_cache.dynamic_state[id], &valid))             \
+            dirty_draw_states |= (1u << id);                                  \
+         if (valid)                                                           \
+            cmd->state.dynamic_state_cache_valid |= (1u << id);               \
+         else                                                                 \
+            cmd->state.dynamic_state_cache_valid &= ~(1u << id);              \
+      } else if (size > 0) {                                                  \
          tu_cs_begin_sub_stream(&cmd->sub_cs, size, &cs);                     \
          tu6_emit_##name<CHIP>(&cs, __VA_ARGS__);                             \
-         if (tu_cs_end_draw_state_dedup(&cmd->sub_cs, &cs,                    \
-                                        &cmd->state.dynamic_state[id],        \
-                                        &cmd->state.dynamic_state_map[id]))   \
-            dirty_draw_states |= (1u << id);                                  \
+         cmd->state.dynamic_state[id] =                                       \
+            tu_cs_end_draw_state(&cmd->sub_cs, &cs);                          \
+         cmd->state.dynamic_state_cache_valid &= ~(1u << id);                 \
+         dirty_draw_states |= (1u << id);                                     \
       } else {                                                                \
          if (cmd->state.dynamic_state[id].size ||                             \
              cmd->state.dynamic_state[id].iova) {                             \
             cmd->state.dynamic_state[id] = {};                                \
             dirty_draw_states |= (1u << id);                                  \
          }                                                                    \
-         cmd->state.dynamic_state_map[id] = NULL;                             \
+         cmd->state.dynamic_state_cache_valid &= ~(1u << id);                 \
       }                                                                       \
    }
 #define DRAW_STATE_FDM(name, id, ...)                                         \
@@ -4976,25 +4990,40 @@ tu_emit_draw_state(struct tu_cmd_buffer *cmd)
          tu6_emit_##name##_fdm(&cs, cmd, __VA_ARGS__);                        \
          cmd->state.dynamic_state[id] =                                       \
             tu_cs_end_draw_state(&cmd->sub_cs, &cs);                          \
-         cmd->state.dynamic_state_map[id] = NULL;                             \
+         cmd->state.dynamic_state_cache_valid &= ~(1u << id);                 \
          tu_cs_set_writeable(&cmd->sub_cs, false);                            \
          dirty_draw_states |= (1u << id);                                     \
       } else {                                                                \
          unsigned size = tu6_##name##_size<CHIP>(cmd->device, __VA_ARGS__);   \
-         if (size > 0) {                                                      \
+         if (size > 0 && size <= TU_DEDUP_DYN_MAX_DWORDS) {                   \
+            uint32_t tmp[TU_DEDUP_DYN_MAX_DWORDS];                            \
+            tu_cs_init_external_reserved(&cs, cmd->device, tmp, tmp + size,   \
+                                         0, false);                           \
+            tu6_emit_##name<CHIP>(&cs, __VA_ARGS__);                          \
+            bool valid =                                                      \
+               !!(cmd->state.dynamic_state_cache_valid & (1u << id));         \
+            if (tu_cs_commit_draw_state_cached(                               \
+                   &cmd->sub_cs, &cs, &cmd->state.dynamic_state[id],          \
+                   cmd->draw_state_cache.dynamic_state[id], &valid))          \
+               dirty_draw_states |= (1u << id);                               \
+            if (valid)                                                        \
+               cmd->state.dynamic_state_cache_valid |= (1u << id);            \
+            else                                                              \
+               cmd->state.dynamic_state_cache_valid &= ~(1u << id);           \
+         } else if (size > 0) {                                               \
             tu_cs_begin_sub_stream(&cmd->sub_cs, size, &cs);                  \
             tu6_emit_##name<CHIP>(&cs, __VA_ARGS__);                          \
-            if (tu_cs_end_draw_state_dedup(&cmd->sub_cs, &cs,                 \
-                                           &cmd->state.dynamic_state[id],     \
-                                           &cmd->state.dynamic_state_map[id]))\
-               dirty_draw_states |= (1u << id);                               \
+            cmd->state.dynamic_state[id] =                                    \
+               tu_cs_end_draw_state(&cmd->sub_cs, &cs);                       \
+            cmd->state.dynamic_state_cache_valid &= ~(1u << id);              \
+            dirty_draw_states |= (1u << id);                                  \
          } else {                                                             \
             if (cmd->state.dynamic_state[id].size ||                          \
                 cmd->state.dynamic_state[id].iova) {                          \
                cmd->state.dynamic_state[id] = {};                             \
                dirty_draw_states |= (1u << id);                               \
             }                                                                 \
-            cmd->state.dynamic_state_map[id] = NULL;                          \
+            cmd->state.dynamic_state_cache_valid &= ~(1u << id);              \
          }                                                                    \
       }                                                                       \
    }

@@ -5232,7 +5232,7 @@ tu_cmd_dynamic_state(struct tu_cmd_buffer *cmd, uint32_t id, uint32_t size)
 
    assert(id < ARRAY_SIZE(cmd->state.dynamic_state));
    cmd->state.dynamic_state[id] = tu_cs_draw_state(&cmd->sub_cs, &cs, size);
-   cmd->state.dynamic_state_map[id] = NULL;
+   cmd->state.dynamic_state_cache_valid &= ~(1u << id);
 
    /* note: this also avoids emitting draw states before renderpass clears,
     * which may use the 3D clear path (for MSAA cases)
@@ -5252,7 +5252,7 @@ tu_cmd_end_dynamic_state(struct tu_cmd_buffer *cmd, struct tu_cs *cs,
 {
    assert(id < ARRAY_SIZE(cmd->state.dynamic_state));
    cmd->state.dynamic_state[id] = tu_cs_end_draw_state(&cmd->sub_cs, cs);
-   cmd->state.dynamic_state_map[id] = NULL;
+   cmd->state.dynamic_state_cache_valid &= ~(1u << id);
 
    /* note: this also avoids emitting draw states before renderpass clears,
     * which may use the 3D clear path (for MSAA cases)
@@ -6504,10 +6504,9 @@ tu_CmdBindPipeline(VkCommandBuffer commandBuffer,
    }
 
    cmd->state.pipeline_draw_states = set_state_mask;
-   u_foreach_bit(i, set_state_mask) {
+   cmd->state.dynamic_state_cache_valid &= ~set_state_mask;
+   u_foreach_bit(i, set_state_mask)
       cmd->state.dynamic_state[i] = pipeline->dynamic_state[i];
-      cmd->state.dynamic_state_map[i] = NULL;
-   }
 
    if (pipeline->shaders[MESA_SHADER_FRAGMENT]->fs.has_fdm !=
        cmd->state.has_fdm) {
@@ -8905,13 +8904,18 @@ tu_emit_consts(struct tu_cmd_buffer *cmd, bool compute, bool *changed = NULL)
          if (changed)
             *changed = (cmd->state.shader_const.size != 0 ||
                         cmd->state.shader_const.iova != 0);
-         cmd->state.shader_const_map = NULL;
+         cmd->state.shader_const_cache_valid = false;
       }
       return (struct tu_draw_state) {};
    }
 
+   const bool use_cache = !compute && dwords <= TU_DEDUP_CONST_MAX_DWORDS;
+   uint32_t tmp[TU_DEDUP_CONST_MAX_DWORDS];
    struct tu_cs cs;
-   tu_cs_begin_sub_stream(&cmd->sub_cs, dwords, &cs);
+   if (use_cache)
+      tu_cs_init_external_reserved(&cs, cmd->device, tmp, tmp + dwords, 0, false);
+   else
+      tu_cs_begin_sub_stream(&cmd->sub_cs, dwords, &cs);
 
    if (shared_consts->type == IR3_PUSH_CONSTS_SHARED) {
       tu6_emit_shared_consts(&cs, shared_consts, cmd->push_constants, compute);
@@ -8957,13 +8961,20 @@ tu_emit_consts(struct tu_cmd_buffer *cmd, bool compute, bool *changed = NULL)
       }
    }
 
-   if (!compute) {
-      bool ch = tu_cs_end_draw_state_dedup(&cmd->sub_cs, &cs,
-                                           &cmd->state.shader_const,
-                                           &cmd->state.shader_const_map);
+   if (use_cache) {
+      bool ch = tu_cs_commit_draw_state_cached(
+         &cmd->sub_cs, &cs, &cmd->state.shader_const,
+         cmd->draw_state_cache.shader_const,
+         &cmd->state.shader_const_cache_valid);
       if (changed)
          *changed = ch;
       return cmd->state.shader_const;
+   }
+
+   if (!compute) {
+      cmd->state.shader_const_cache_valid = false;
+      if (changed)
+         *changed = true;
    }
 
    return tu_cs_end_draw_state(&cmd->sub_cs, &cs);
@@ -9649,8 +9660,10 @@ tu6_draw_common(struct tu_cmd_buffer *cmd,
       uint32_t size = 8 +
                       (cmd->device->physical_device->info->props.lrz_track_quirk ? 2 : 0) +
                       (CHIP >= A7XX ? 2 : 0); // A7XX has extra packets from LRZ_CNTL2.
+      assert(size <= TU_DEDUP_LRZ_MAX_DWORDS);
+      uint32_t tmp[TU_DEDUP_LRZ_MAX_DWORDS];
 
-      tu_cs_begin_sub_stream(&cmd->sub_cs, size, &cs);
+      tu_cs_init_external_reserved(&cs, cmd->device, tmp, tmp + size, 0, false);
       tu6_update_simplified_stencil_state(cmd);
       tu6_emit_lrz<CHIP>(cmd, &cs);
       tu6_build_depth_plane_z_mode<CHIP>(cmd, &cs);
@@ -9659,12 +9672,12 @@ tu6_draw_common(struct tu_cmd_buffer *cmd,
        * this state although the resulting commands usually don't change.
        * The state above still has to be recomputed for its side effects on
        * the LRZ tracking, but if the commands are identical to the ones the
-       * GPU already has, rewind sub_cs, keep the old draw state and don't
-       * re-emit it.
+       * GPU already has, keep the old draw state without touching sub_cs.
        */
-      dirty_lrz = tu_cs_end_draw_state_dedup(&cmd->sub_cs, &cs,
-                                             &cmd->state.lrz_and_depth_plane_state,
-                                             &cmd->state.lrz_and_depth_plane_map);
+      dirty_lrz = tu_cs_commit_draw_state_cached(
+         &cmd->sub_cs, &cs, &cmd->state.lrz_and_depth_plane_state,
+         cmd->draw_state_cache.lrz_and_depth_plane,
+         &cmd->state.lrz_and_depth_plane_cache_valid);
    }
 
    if (BITSET_TEST(cmd->vk.dynamic_graphics_state.dirty,

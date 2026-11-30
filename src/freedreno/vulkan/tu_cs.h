@@ -455,44 +455,56 @@ tu_cs_sanity_check(const struct tu_cs *cs)
 }
 
 /**
- * End a draw-state sub-stream, deduplicating against the previously emitted
- * state in *state / *state_map.  If the newly emitted commands are identical
- * to the previous non-writeable draw state, rewind cs (reclaiming the sub_cs
- * space) and return false so the caller can skip CP_SET_DRAW_STATE.
- * Otherwise commit the new draw state, update *state and *state_map, and
- * return true.
+ * Commit a draw-state command stream emitted into a cached CPU scratch buffer
+ * `tmp_cs` without ever reading back from write-combined `sub_cs` memory.
+ * If `*cache_valid` is true and the emitted commands match `cache_buf` (both
+ * in normal cached RAM / L1), skip touching `sub_cs` altogether and return
+ * false so the caller omits CP_SET_DRAW_STATE.  Otherwise copy the commands
+ * sequentially into `sub_cs`, update `*state`, `cache_buf`, and `*cache_valid`,
+ * and return true.
  */
 static inline bool
-tu_cs_end_draw_state_dedup(struct tu_cs *cs, struct tu_cs *sub_cs,
-                           struct tu_draw_state *state,
-                           const uint32_t **state_map)
+tu_cs_commit_draw_state_cached(struct tu_cs *sub_cs,
+                               const struct tu_cs *tmp_cs,
+                               struct tu_draw_state *state,
+                               uint32_t *cache_buf,
+                               bool *cache_valid)
 {
-   assert(cs->mode == TU_CS_MODE_SUB_STREAM);
+   assert(sub_cs->mode == TU_CS_MODE_SUB_STREAM);
+   tu_cs_sanity_check(tmp_cs);
 
-   if (likely(cs->status == VK_SUCCESS && sub_cs->status == VK_SUCCESS)) {
-      assert(sub_cs->start == cs->cur && sub_cs->end == cs->reserved_end);
-      const uint32_t dwords = sub_cs->cur - sub_cs->start;
+   const uint32_t dwords = tmp_cs->cur - tmp_cs->start;
+   const size_t bytes = dwords * sizeof(uint32_t);
 
-      if (*state_map && state->iova &&
-          !state->writeable && !sub_cs->writeable &&
-          state->size == dwords &&
-          (dwords == 0 ||
-           !memcmp(*state_map, sub_cs->start, dwords * sizeof(uint32_t)))) {
-         tu_cs_sanity_check(sub_cs);
-         tu_cs_end(sub_cs);
-         cs->reserved_end = cs->cur;
-         return false;
-      }
+   if (*cache_valid && state->iova && !state->writeable &&
+       state->size == dwords &&
+       (dwords == 0 || !memcmp(cache_buf, tmp_cs->start, bytes))) {
+      return false;
+   }
 
-      const uint32_t *new_map = sub_cs->start;
-      struct tu_draw_state new_state = tu_cs_end_draw_state(cs, sub_cs);
-      *state = new_state;
-      *state_map = (new_state.iova && !new_state.writeable) ? new_map : NULL;
+   if (dwords == 0) {
+      bool changed = (state->size != 0 || state->iova != 0);
+      *state = (struct tu_draw_state) {};
+      *cache_valid = false;
+      return changed;
+   }
+
+   struct tu_cs_memory mem;
+   VkResult result = tu_cs_alloc(sub_cs, dwords, 1, &mem);
+   if (unlikely(result != VK_SUCCESS)) {
+      *state = (struct tu_draw_state) {};
+      *cache_valid = false;
       return true;
    }
 
-   *state = tu_cs_end_draw_state(cs, sub_cs);
-   *state_map = NULL;
+   memcpy(mem.map, tmp_cs->start, bytes);
+   memcpy(cache_buf, tmp_cs->start, bytes);
+   *state = (struct tu_draw_state) {
+      .iova = mem.iova,
+      .size = dwords,
+      .writeable = sub_cs->writeable,
+   };
+   *cache_valid = !sub_cs->writeable;
    return true;
 }
 

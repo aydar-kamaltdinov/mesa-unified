@@ -551,10 +551,10 @@ struct tu_cmd_state
 
    /* saved states to re-emit in TU_CMD_DIRTY_DRAW_STATE case */
    struct tu_draw_state dynamic_state[TU_DYNAMIC_STATE_COUNT];
-   const uint32_t *dynamic_state_map[TU_DYNAMIC_STATE_COUNT];
+   uint32_t dynamic_state_cache_valid;
    struct tu_draw_state vertex_buffers;
    struct tu_draw_state shader_const;
-   const uint32_t *shader_const_map;
+   bool shader_const_cache_valid;
    struct tu_draw_state desc_sets;
    struct tu_draw_state load_state;
    struct tu_draw_state compute_load_state;
@@ -679,10 +679,7 @@ struct tu_cmd_state
    struct tu_lrz_state lrz;
 
    struct tu_draw_state lrz_and_depth_plane_state;
-   /* CPU copy of the commands in lrz_and_depth_plane_state, used to skip
-    * re-emitting it when rebuilding it yields the same commands.
-    */
-   const uint32_t *lrz_and_depth_plane_map;
+   bool lrz_and_depth_plane_cache_valid;
 
    struct tu_vs_params last_vs_params;
    bool last_draw_indexed;
@@ -814,6 +811,20 @@ struct tu_cmd_buffer
       int32_t gmem_offset[3 * (MAX_RTS + 1) + 2][TU_GMEM_LAYOUT_COUNT];
       int32_t gmem_offset_stencil[3 * (MAX_RTS + 1) + 2][TU_GMEM_LAYOUT_COUNT];
    } dynamic_gmem_config_cache;
+
+   /* Cached CPU-side copies of recently emitted draw states (kept outside
+    * cmd->state so BeginCommandBuffer doesn't zero them; validity is tracked
+    * by bitmask/bools inside cmd->state). Avoids reading back write-combined
+    * sub_cs memory when deduplicating states.
+    */
+#define TU_DEDUP_DYN_MAX_DWORDS   64
+#define TU_DEDUP_CONST_MAX_DWORDS 128
+#define TU_DEDUP_LRZ_MAX_DWORDS   16
+   struct {
+      uint32_t dynamic_state[TU_DYNAMIC_STATE_COUNT][TU_DEDUP_DYN_MAX_DWORDS];
+      uint32_t shader_const[TU_DEDUP_CONST_MAX_DWORDS];
+      uint32_t lrz_and_depth_plane[TU_DEDUP_LRZ_MAX_DWORDS];
+   } draw_state_cache;
 
    struct tu_cs cs;
    struct tu_cs draw_cs;
