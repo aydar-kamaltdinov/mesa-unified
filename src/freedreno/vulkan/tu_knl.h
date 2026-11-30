@@ -174,6 +174,8 @@ struct tu_knl {
                           void *metadata, uint32_t metadata_size);
    void *(*submit_create)(struct tu_device *device);
    void (*submit_finish)(struct tu_device *device, void *_submit);
+   /* Optional. Resets a submit object for reuse without freeing its backing arrays. */
+   void (*submit_reset)(struct tu_device *device, void *_submit);
    void (*submit_add_entries)(struct tu_device *device, void *_submit,
                               struct tu_cs_entry *entries,
                               unsigned num_entries);

@@ -20,6 +20,102 @@ tu_sanitize_ib_size(uint32_t size)
    return MIN2(size, 0x0fffff);
 }
 
+static inline unsigned
+tu_cs_bo_pool_idx(bool ib1, bool writeable)
+{
+   return (ib1 ? 2u : 0u) | (writeable ? 1u : 0u);
+}
+
+void
+tu_cs_bo_cache_init(struct tu_device *device)
+{
+   struct tu_cs_bo_cache *cache = &device->cs_bo_cache;
+   mtx_init(&cache->mtx, mtx_plain);
+   cache->total_bytes = 0;
+   memset(cache->buckets, 0, sizeof(cache->buckets));
+}
+
+void
+tu_cs_bo_cache_finish(struct tu_device *device)
+{
+   struct tu_cs_bo_cache *cache = &device->cs_bo_cache;
+   mtx_lock(&cache->mtx);
+   for (unsigned p = 0; p < 4; p++) {
+      for (unsigned b = 0; b < TU_CS_BO_CACHE_BUCKETS; b++) {
+         struct tu_cs_bo_cache_bucket *bucket = &cache->buckets[p][b];
+         for (uint32_t i = 0; i < bucket->count; i++)
+            tu_bo_finish(device, bucket->bos[i]);
+         bucket->count = 0;
+      }
+   }
+   cache->total_bytes = 0;
+   mtx_unlock(&cache->mtx);
+   mtx_destroy(&cache->mtx);
+}
+
+static struct tu_bo *
+tu_cs_bo_cache_pop(struct tu_device *device, uint64_t alloc_size,
+                   bool ib1, bool writeable)
+{
+   if (unlikely(FD_RD_DUMP(ENABLE)))
+      return NULL;
+
+   unsigned size_log2 = MAX2(util_logbase2_ceil64(alloc_size),
+                             (unsigned)TU_CS_BO_CACHE_MIN_LOG2);
+   if (size_log2 > TU_CS_BO_CACHE_MAX_LOG2)
+      return NULL;
+
+   struct tu_cs_bo_cache *cache = &device->cs_bo_cache;
+   unsigned pool = tu_cs_bo_pool_idx(ib1, writeable);
+   unsigned bucket_idx = size_log2 - TU_CS_BO_CACHE_MIN_LOG2;
+   struct tu_bo *bo = NULL;
+
+   mtx_lock(&cache->mtx);
+   struct tu_cs_bo_cache_bucket *bucket = &cache->buckets[pool][bucket_idx];
+   if (bucket->count > 0) {
+      bo = bucket->bos[--bucket->count];
+      cache->total_bytes -= bo->size;
+   }
+   mtx_unlock(&cache->mtx);
+
+   return bo;
+}
+
+static void
+tu_cs_bo_cache_put(struct tu_device *device, struct tu_bo *bo,
+                   bool ib1, bool writeable)
+{
+   if (unlikely(FD_RD_DUMP(ENABLE)) || !bo->map ||
+       p_atomic_read(&bo->refcnt) != 1 ||
+       bo->size < (1ull << TU_CS_BO_CACHE_MIN_LOG2)) {
+      tu_bo_finish(device, bo);
+      return;
+   }
+
+   unsigned size_log2 = util_logbase2_64(bo->size);
+   if (size_log2 > TU_CS_BO_CACHE_MAX_LOG2) {
+      tu_bo_finish(device, bo);
+      return;
+   }
+
+   struct tu_cs_bo_cache *cache = &device->cs_bo_cache;
+   unsigned pool = tu_cs_bo_pool_idx(ib1, writeable);
+   unsigned bucket_idx = size_log2 - TU_CS_BO_CACHE_MIN_LOG2;
+
+   mtx_lock(&cache->mtx);
+   struct tu_cs_bo_cache_bucket *bucket = &cache->buckets[pool][bucket_idx];
+   if (bucket->count < TU_CS_BO_CACHE_MAX_PER_BUCKET &&
+       cache->total_bytes + bo->size <= TU_CS_BO_CACHE_MAX_BYTES) {
+      bucket->bos[bucket->count++] = bo;
+      cache->total_bytes += bo->size;
+      mtx_unlock(&cache->mtx);
+      return;
+   }
+   mtx_unlock(&cache->mtx);
+
+   tu_bo_finish(device, bo);
+}
+
 /**
  * Initialize a command stream.
  */
@@ -77,12 +173,12 @@ tu_cs_finish(struct tu_cs *cs)
 {
    for (uint32_t i = 0; i < cs->read_only.bo_count; ++i) {
       TU_RMV(resource_destroy, cs->device, cs->read_only.bos[i]);
-      tu_bo_finish(cs->device, cs->read_only.bos[i]);
+      tu_cs_bo_cache_put(cs->device, cs->read_only.bos[i], cs->ib1, false);
    }
 
    for (uint32_t i = 0; i < cs->read_write.bo_count; ++i) {
       TU_RMV(resource_destroy, cs->device, cs->read_write.bos[i]);
-      tu_bo_finish(cs->device, cs->read_write.bos[i]);
+      tu_cs_bo_cache_put(cs->device, cs->read_write.bos[i], cs->ib1, true);
    }
 
    if (cs->refcount_bo)
@@ -174,23 +270,27 @@ tu_cs_add_bo(struct tu_cs *cs, uint32_t size)
       bos->bos = new_bos;
    }
 
-   struct tu_bo *new_bo;
+   uint64_t alloc_size = (uint64_t)size * sizeof(uint32_t);
+   struct tu_bo *new_bo =
+      tu_cs_bo_cache_pop(cs->device, alloc_size, cs->ib1, cs->writeable);
 
-   VkResult result =
-      tu_bo_init_new(cs->device, NULL, &new_bo, size * sizeof(uint32_t),
-                     static_cast<enum tu_bo_alloc_flags>(COND(!cs->writeable,
-                                                   TU_BO_ALLOC_GPU_READ_ONLY) |
-                                              TU_BO_ALLOC_ALLOW_DUMP |
-                                              COND(cs->ib1, tu_bo_ib1_flags(cs->device))),
-                     cs->name);
-   if (result != VK_SUCCESS) {
-      return result;
-   }
+   if (!new_bo) {
+      VkResult result =
+         tu_bo_init_new(cs->device, NULL, &new_bo, alloc_size,
+                        static_cast<enum tu_bo_alloc_flags>(COND(!cs->writeable,
+                                                      TU_BO_ALLOC_GPU_READ_ONLY) |
+                                                 TU_BO_ALLOC_ALLOW_DUMP |
+                                                 COND(cs->ib1, tu_bo_ib1_flags(cs->device))),
+                        cs->name);
+      if (result != VK_SUCCESS) {
+         return result;
+      }
 
-   result = tu_bo_map(cs->device, new_bo, NULL);
-   if (result != VK_SUCCESS) {
-      tu_bo_finish(cs->device, new_bo);
-      return result;
+      result = tu_bo_map(cs->device, new_bo, NULL);
+      if (result != VK_SUCCESS) {
+         tu_bo_finish(cs->device, new_bo);
+         return result;
+      }
    }
 
    TU_RMV(cmd_buffer_bo_create, cs->device, new_bo);
@@ -198,7 +298,8 @@ tu_cs_add_bo(struct tu_cs *cs, uint32_t size)
    bos->bos[bos->bo_count++] = new_bo;
 
    cs->start = cs->cur = cs->reserved_end = static_cast<uint32_t *>(new_bo->map);
-   cs->end = cs->start + size;
+   uint32_t bo_dwords = tu_sanitize_ib_size(new_bo->size / sizeof(uint32_t));
+   cs->end = cs->start + MAX2(size, bo_dwords);
 
    return VK_SUCCESS;
 }
@@ -594,12 +695,12 @@ tu_cs_reset(struct tu_cs *cs)
 
    for (uint32_t i = 0; i + 1 < cs->read_only.bo_count; ++i) {
       TU_RMV(resource_destroy, cs->device, cs->read_only.bos[i]);
-      tu_bo_finish(cs->device, cs->read_only.bos[i]);
+      tu_cs_bo_cache_put(cs->device, cs->read_only.bos[i], cs->ib1, false);
    }
 
    for (uint32_t i = 0; i + 1 < cs->read_write.bo_count; ++i) {
       TU_RMV(resource_destroy, cs->device, cs->read_write.bos[i]);
-      tu_bo_finish(cs->device, cs->read_write.bos[i]);
+      tu_cs_bo_cache_put(cs->device, cs->read_write.bos[i], cs->ib1, true);
    }
 
    assert(!cs->writeable);

@@ -328,6 +328,25 @@ struct tu_pvtmem_bo {
       uint32_t per_fiber_size, per_sp_size;
 };
 
+#define TU_CS_BO_CACHE_MIN_LOG2 12 /* 4 KB */
+#define TU_CS_BO_CACHE_MAX_LOG2 22 /* 4 MB */
+#define TU_CS_BO_CACHE_BUCKETS \
+   (TU_CS_BO_CACHE_MAX_LOG2 - TU_CS_BO_CACHE_MIN_LOG2 + 1)
+#define TU_CS_BO_CACHE_MAX_PER_BUCKET 8
+#define TU_CS_BO_CACHE_MAX_BYTES (32u * 1024u * 1024u)
+
+struct tu_cs_bo_cache_bucket {
+   struct tu_bo *bos[TU_CS_BO_CACHE_MAX_PER_BUCKET];
+   uint32_t count;
+};
+
+struct tu_cs_bo_cache {
+   mtx_t mtx;
+   uint64_t total_bytes;
+   /* Indexed by (ib1 ? 2 : 0) | (writeable ? 1 : 0). */
+   struct tu_cs_bo_cache_bucket buckets[4][TU_CS_BO_CACHE_BUCKETS];
+};
+
 struct tu_virtio_device;
 
 struct tu_device
@@ -397,6 +416,11 @@ struct tu_device
     */
    struct tu_suballocator vis_stream_suballocator;
    mtx_t vis_stream_suballocator_mtx;
+
+   /* Bounded device-level cache for tu_cs BOs to avoid per-reset/create
+    * kernel alloc/map/alias/free syscalls (especially IB1 VBO aliases on A8XX).
+    */
+   struct tu_cs_bo_cache cs_bo_cache;
 
    /* Lazily allocated, protected by the device mutex. */
    struct tu_bo *tess_bo;

@@ -252,6 +252,12 @@ void
 tu_breadcrumbs_finish(struct tu_device *device);
 
 void
+tu_cs_bo_cache_init(struct tu_device *device);
+
+void
+tu_cs_bo_cache_finish(struct tu_device *device);
+
+void
 tu_cs_init(struct tu_cs *cs,
            struct tu_device *device,
            enum tu_cs_mode mode,
@@ -446,6 +452,48 @@ tu_cs_sanity_check(const struct tu_cs *cs)
    assert(cs->start <= cs->cur);
    assert(cs->cur <= cs->reserved_end);
    assert(cs->reserved_end <= cs->end);
+}
+
+/**
+ * End a draw-state sub-stream, deduplicating against the previously emitted
+ * state in *state / *state_map.  If the newly emitted commands are identical
+ * to the previous non-writeable draw state, rewind cs (reclaiming the sub_cs
+ * space) and return false so the caller can skip CP_SET_DRAW_STATE.
+ * Otherwise commit the new draw state, update *state and *state_map, and
+ * return true.
+ */
+static inline bool
+tu_cs_end_draw_state_dedup(struct tu_cs *cs, struct tu_cs *sub_cs,
+                           struct tu_draw_state *state,
+                           const uint32_t **state_map)
+{
+   assert(cs->mode == TU_CS_MODE_SUB_STREAM);
+
+   if (likely(cs->status == VK_SUCCESS && sub_cs->status == VK_SUCCESS)) {
+      assert(sub_cs->start == cs->cur && sub_cs->end == cs->reserved_end);
+      const uint32_t dwords = sub_cs->cur - sub_cs->start;
+
+      if (*state_map && state->iova &&
+          !state->writeable && !sub_cs->writeable &&
+          state->size == dwords &&
+          (dwords == 0 ||
+           !memcmp(*state_map, sub_cs->start, dwords * sizeof(uint32_t)))) {
+         tu_cs_sanity_check(sub_cs);
+         tu_cs_end(sub_cs);
+         cs->reserved_end = cs->cur;
+         return false;
+      }
+
+      const uint32_t *new_map = sub_cs->start;
+      struct tu_draw_state new_state = tu_cs_end_draw_state(cs, sub_cs);
+      *state = new_state;
+      *state_map = (new_state.iova && !new_state.writeable) ? new_map : NULL;
+      return true;
+   }
+
+   *state = tu_cs_end_draw_state(cs, sub_cs);
+   *state_map = NULL;
+   return true;
 }
 
 void

@@ -3347,6 +3347,8 @@ tu_CreateDevice(VkPhysicalDevice physicalDevice,
                                           tu_bo_ib1_flags(device)),
       "vis_stream_suballoc");
 
+   tu_cs_bo_cache_init(device);
+
    result = tu_bo_init_new(
       device, NULL, &device->global_bo, global_size,
       static_cast<enum tu_bo_alloc_flags>(TU_BO_ALLOC_ALLOW_DUMP |
@@ -3584,6 +3586,7 @@ fail_global_bo_map:
    vk_free(&device->vk.alloc, device->submit_bo_list);
    util_dynarray_fini(&device->dump_bo_list);
 fail_global_bo:
+   tu_cs_bo_cache_finish(device);
    if (physical_device->has_set_iova)
       util_vma_heap_finish(&device->vma);
 fail_free_zombie_vma:
@@ -3700,6 +3703,8 @@ tu_DestroyDevice(VkDevice _device, const VkAllocationCallbacks *pAllocator)
       tu_bo_suballocator_finish(device->trace_suballoc);
       vk_free(&device->vk.alloc, device->trace_suballoc);
    }
+
+   tu_cs_bo_cache_finish(device);
 
    if (device->msrtss_color_temporary)
       tu_destroy_memory(device, device->msrtss_color_temporary);

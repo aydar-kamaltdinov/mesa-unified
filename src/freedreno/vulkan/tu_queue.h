@@ -39,6 +39,9 @@ struct tu_queue
 
    uint32_t kgsl_queue_timeline_id;
    uint64_t kgsl_queue_timeline_seqno;
+
+   /* Cached kernel submit object reused across submissions under device->submit_mutex. */
+   void *cached_submit;
 };
 VK_DEFINE_HANDLE_CASTS(tu_queue, vk.base, VkQueue, VK_OBJECT_TYPE_QUEUE)
 

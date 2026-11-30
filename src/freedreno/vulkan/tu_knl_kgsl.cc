@@ -2325,6 +2325,32 @@ kgsl_submit_finish(struct tu_device *device,
 }
 
 static void
+kgsl_submit_reset(struct tu_device *device,
+                  void *_submit)
+{
+   struct tu_kgsl_queue_submit *submit =
+      static_cast<struct tu_kgsl_queue_submit *>(_submit);
+
+   if (unlikely(submit->commands.capacity > 64 * 1024))
+      util_dynarray_fini(&submit->commands);
+   else
+      util_dynarray_clear(&submit->commands);
+
+   if (unlikely(submit->ranges.capacity > 64 * 1024))
+      util_dynarray_fini(&submit->ranges);
+   else
+      util_dynarray_clear(&submit->ranges);
+
+   if (unlikely(submit->bind_cmds.capacity > 64 * 1024))
+      util_dynarray_fini(&submit->bind_cmds);
+   else
+      util_dynarray_clear(&submit->bind_cmds);
+
+   submit->cur_vma = NULL;
+   submit->cur_vma_range_start = 0;
+}
+
+static void
 kgsl_submit_add_entries(struct tu_device *device, void *_submit,
                         struct tu_cs_entry *entries, unsigned num_entries)
 {
@@ -3510,6 +3536,7 @@ static const struct tu_knl kgsl_knl_funcs = {
       .bo_finish = kgsl_bo_finish,
       .submit_create = kgsl_submit_create,
       .submit_finish = kgsl_submit_finish,
+      .submit_reset = kgsl_submit_reset,
       .submit_add_entries = kgsl_submit_add_entries,
       .submit_add_bind = kgsl_submit_add_bind,
       .queue_submit = kgsl_queue_submit,

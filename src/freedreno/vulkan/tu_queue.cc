@@ -339,6 +339,30 @@ resolve_cb_control_patchpoints(struct tu_queue *queue,
    return VK_SUCCESS;
 }
 
+static void *
+tu_queue_acquire_submit(struct tu_queue *queue)
+{
+   struct tu_device *device = queue->device;
+   if (queue->cached_submit) {
+      void *submit = queue->cached_submit;
+      queue->cached_submit = NULL;
+      device->instance->knl->submit_reset(device, submit);
+      return submit;
+   }
+   return tu_submit_create(device);
+}
+
+static void
+tu_queue_release_submit(struct tu_queue *queue, void *submit)
+{
+   struct tu_device *device = queue->device;
+   if (device->instance->knl->submit_reset && !queue->cached_submit) {
+      queue->cached_submit = submit;
+   } else {
+      tu_submit_finish(device, submit);
+   }
+}
+
 static VkResult
 queue_submit_sparse(struct vk_queue *_queue, struct vk_queue_submit *vk_submit)
 {
@@ -347,7 +371,7 @@ queue_submit_sparse(struct vk_queue *_queue, struct vk_queue_submit *vk_submit)
 
    pthread_mutex_lock(&device->submit_mutex);
 
-   void *submit = tu_submit_create(device);
+   void *submit = tu_queue_acquire_submit(queue);
    if (!submit) {
       pthread_mutex_unlock(&device->submit_mutex);
       return VK_ERROR_OUT_OF_HOST_MEMORY;
@@ -399,18 +423,17 @@ queue_submit_sparse(struct vk_queue *_queue, struct vk_queue_submit *vk_submit)
                       vk_submit->signals, vk_submit->signal_count,
                       NULL);
 
+   tu_queue_release_submit(queue, submit);
+
    if (result != VK_SUCCESS) {
       pthread_mutex_unlock(&device->submit_mutex);
-      goto out;
+      return result;
    }
 
    device->submit_count++;
 
    pthread_mutex_unlock(&device->submit_mutex);
    pthread_cond_broadcast(&queue->device->timeline_cond);
-
-out:
-   tu_submit_finish(device, submit);
 
    return result;
 }
@@ -461,7 +484,7 @@ queue_submit(struct vk_queue *_queue, struct vk_queue_submit *vk_submit)
 
    struct tu_u_trace_submission_data *u_trace_submission_data = NULL;
 
-   void *submit = tu_submit_create(device);
+   void *submit = tu_queue_acquire_submit(queue);
    if (!submit) {
       result = VK_ERROR_OUT_OF_HOST_MEMORY;
       pthread_mutex_unlock(&device->submit_mutex);
@@ -471,16 +494,18 @@ queue_submit(struct vk_queue *_queue, struct vk_queue_submit *vk_submit)
    result = resolve_vis_stream_patchpoints(queue, submit, &dump_cmds,
                                            cmd_buffers, cmdbuf_count);
    if (result != VK_SUCCESS) {
+      tu_queue_release_submit(queue, submit);
       pthread_mutex_unlock(&device->submit_mutex);
-      goto out;
+      goto fail_create_submit;
    }
 
    result = resolve_cb_control_patchpoints(queue, submit, &dump_cmds,
                                            cmd_buffers, cmdbuf_count);
 
    if (result != VK_SUCCESS) {
+      tu_queue_release_submit(queue, submit);
       pthread_mutex_unlock(&device->submit_mutex);
-      goto out;
+      goto fail_create_submit;
    }
 
    if (has_trace_points) {
@@ -577,9 +602,11 @@ queue_submit(struct vk_queue *_queue, struct vk_queue_submit *vk_submit)
                       vk_submit->signals, vk_submit->signal_count,
                       u_trace_submission_data);
 
+   tu_queue_release_submit(queue, submit);
+
    if (result != VK_SUCCESS) {
       pthread_mutex_unlock(&device->submit_mutex);
-      goto out;
+      goto fail_create_submit;
    }
 
    tu_debug_bos_print_stats(device);
@@ -611,9 +638,6 @@ queue_submit(struct vk_queue *_queue, struct vk_queue_submit *vk_submit)
    pthread_cond_broadcast(&queue->device->timeline_cond);
 
    u_trace_context_process(&device->trace_context, false);
-
-out:
-   tu_submit_finish(device, submit);
 
 fail_create_submit:
    if (cmd_buffers != reinterpret_cast<struct tu_cmd_buffer **>(vk_submit->command_buffers))
@@ -679,6 +703,10 @@ void
 tu_queue_finish(struct tu_queue *queue)
 {
    bool emulated = vk_queue_is_emulated(&queue->vk);
+   if (queue->cached_submit) {
+      tu_submit_finish(queue->device, queue->cached_submit);
+      queue->cached_submit = NULL;
+   }
    vk_queue_finish(&queue->vk);
    if (!emulated)
       tu_drm_submitqueue_close(queue->device, queue);

@@ -5232,6 +5232,7 @@ tu_cmd_dynamic_state(struct tu_cmd_buffer *cmd, uint32_t id, uint32_t size)
 
    assert(id < ARRAY_SIZE(cmd->state.dynamic_state));
    cmd->state.dynamic_state[id] = tu_cs_draw_state(&cmd->sub_cs, &cs, size);
+   cmd->state.dynamic_state_map[id] = NULL;
 
    /* note: this also avoids emitting draw states before renderpass clears,
     * which may use the 3D clear path (for MSAA cases)
@@ -5251,6 +5252,7 @@ tu_cmd_end_dynamic_state(struct tu_cmd_buffer *cmd, struct tu_cs *cs,
 {
    assert(id < ARRAY_SIZE(cmd->state.dynamic_state));
    cmd->state.dynamic_state[id] = tu_cs_end_draw_state(&cmd->sub_cs, cs);
+   cmd->state.dynamic_state_map[id] = NULL;
 
    /* note: this also avoids emitting draw states before renderpass clears,
     * which may use the 3D clear path (for MSAA cases)
@@ -6502,8 +6504,10 @@ tu_CmdBindPipeline(VkCommandBuffer commandBuffer,
    }
 
    cmd->state.pipeline_draw_states = set_state_mask;
-   u_foreach_bit(i, set_state_mask)
+   u_foreach_bit(i, set_state_mask) {
       cmd->state.dynamic_state[i] = pipeline->dynamic_state[i];
+      cmd->state.dynamic_state_map[i] = NULL;
+   }
 
    if (pipeline->shaders[MESA_SHADER_FRAGMENT]->fs.has_fdm !=
        cmd->state.has_fdm) {
@@ -8887,7 +8891,7 @@ tu_emit_bindless_base_addresses(struct tu_cs *cs,
 
 template <chip CHIP>
 static struct tu_draw_state
-tu_emit_consts(struct tu_cmd_buffer *cmd, bool compute)
+tu_emit_consts(struct tu_cmd_buffer *cmd, bool compute, bool *changed = NULL)
 {
    uint32_t dwords = 0;
    const struct tu_push_constant_range *shared_consts =
@@ -8896,8 +8900,15 @@ tu_emit_consts(struct tu_cmd_buffer *cmd, bool compute)
 
    dwords = tu6_const_size(cmd, shared_consts, compute);
 
-   if (dwords == 0)
+   if (dwords == 0) {
+      if (!compute) {
+         if (changed)
+            *changed = (cmd->state.shader_const.size != 0 ||
+                        cmd->state.shader_const.iova != 0);
+         cmd->state.shader_const_map = NULL;
+      }
       return (struct tu_draw_state) {};
+   }
 
    struct tu_cs cs;
    tu_cs_begin_sub_stream(&cmd->sub_cs, dwords, &cs);
@@ -8944,6 +8955,15 @@ tu_emit_consts(struct tu_cmd_buffer *cmd, bool compute)
                                          static_cast<mesa_shader_stage>(type),
                                          descriptors);
       }
+   }
+
+   if (!compute) {
+      bool ch = tu_cs_end_draw_state_dedup(&cmd->sub_cs, &cs,
+                                           &cmd->state.shader_const,
+                                           &cmd->state.shader_const_map);
+      if (changed)
+         *changed = ch;
+      return cmd->state.shader_const;
    }
 
    return tu_cs_end_draw_state(&cmd->sub_cs, &cs);
@@ -9630,13 +9650,7 @@ tu6_draw_common(struct tu_cmd_buffer *cmd,
                       (cmd->device->physical_device->info->props.lrz_track_quirk ? 2 : 0) +
                       (CHIP >= A7XX ? 2 : 0); // A7XX has extra packets from LRZ_CNTL2.
 
-      const struct tu_draw_state prev_state =
-         cmd->state.lrz_and_depth_plane_state;
-      const uint32_t *prev_map = cmd->state.lrz_and_depth_plane_map;
-
-      cmd->state.lrz_and_depth_plane_state =
-         tu_cs_draw_state(&cmd->sub_cs, &cs, size);
-      const uint32_t *map = cs.start;
+      tu_cs_begin_sub_stream(&cmd->sub_cs, size, &cs);
       tu6_update_simplified_stencil_state(cmd);
       tu6_emit_lrz<CHIP>(cmd, &cs);
       tu6_build_depth_plane_z_mode<CHIP>(cmd, &cs);
@@ -9645,20 +9659,12 @@ tu6_draw_common(struct tu_cmd_buffer *cmd,
        * this state although the resulting commands usually don't change.
        * The state above still has to be recomputed for its side effects on
        * the LRZ tracking, but if the commands are identical to the ones the
-       * GPU already has, keep the old draw state and don't re-emit it.
+       * GPU already has, rewind sub_cs, keep the old draw state and don't
+       * re-emit it.
        */
-      const struct tu_draw_state new_state =
-         cmd->state.lrz_and_depth_plane_state;
-      if (prev_map && prev_state.iova && new_state.iova &&
-          !prev_state.writeable && !new_state.writeable &&
-          prev_state.size == new_state.size &&
-          cs.cur == cs.end &&
-          !memcmp(prev_map, map, new_state.size * sizeof(uint32_t))) {
-         cmd->state.lrz_and_depth_plane_state = prev_state;
-         dirty_lrz = false;
-      } else {
-         cmd->state.lrz_and_depth_plane_map = new_state.iova ? map : NULL;
-      }
+      dirty_lrz = tu_cs_end_draw_state_dedup(&cmd->sub_cs, &cs,
+                                             &cmd->state.lrz_and_depth_plane_state,
+                                             &cmd->state.lrz_and_depth_plane_map);
    }
 
    if (BITSET_TEST(cmd->vk.dynamic_graphics_state.dirty,
@@ -9681,8 +9687,9 @@ tu6_draw_common(struct tu_cmd_buffer *cmd,
          return result;
    }
 
+   bool dirty_shader_consts = false;
    if (dirty & TU_CMD_DIRTY_SHADER_CONSTS)
-      cmd->state.shader_const = tu_emit_consts<CHIP>(cmd, false);
+      cmd->state.shader_const = tu_emit_consts<CHIP>(cmd, false, &dirty_shader_consts);
 
    if (dirty & TU_CMD_DIRTY_DESC_SETS)
       tu6_emit_descriptor_sets<CHIP>(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS);
@@ -9772,7 +9779,7 @@ tu6_draw_common(struct tu_cmd_buffer *cmd,
       /* emit draw states that were just updated */
       uint32_t draw_state_count =
          util_bitcount(dynamic_draw_state_dirty) +
-         ((dirty & TU_CMD_DIRTY_SHADER_CONSTS) ? 1 : 0) +
+         (dirty_shader_consts ? 1 : 0) +
          ((dirty & TU_CMD_DIRTY_DESC_SETS) ? 2 : 0) +
          ((dirty & TU_CMD_DIRTY_VERTEX_BUFFERS) ? 1 : 0) +
          ((dirty & TU_CMD_DIRTY_VS_PARAMS) ? 1 : 0) +
@@ -9782,7 +9789,7 @@ tu6_draw_common(struct tu_cmd_buffer *cmd,
       if (draw_state_count > 0)
          tu_cs_emit_pkt7(cs, CP_SET_DRAW_STATE, 3 * draw_state_count);
 
-      if (dirty & TU_CMD_DIRTY_SHADER_CONSTS)
+      if (dirty_shader_consts)
          tu_cs_emit_draw_state(cs, TU_DRAW_STATE_CONST, cmd->state.shader_const);
       if (dirty & TU_CMD_DIRTY_DESC_SETS) {
          tu_cs_emit_draw_state(cs, TU_DRAW_STATE_DESC_SETS, cmd->state.desc_sets);
