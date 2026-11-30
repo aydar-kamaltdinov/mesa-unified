@@ -5465,7 +5465,7 @@ tu_dirty_desc_sets(struct tu_cmd_buffer *cmd,
       cmd->state.dirty |= TU_CMD_DIRTY_COMPUTE_DESC_SETS;
    } else {
       assert(pipelineBindPoint == VK_PIPELINE_BIND_POINT_GRAPHICS);
-      cmd->state.dirty |= TU_CMD_DIRTY_DESC_SETS;
+      cmd->state.dirty |= TU_CMD_DIRTY_DESC_SETS | TU_CMD_DIRTY_DESC_SETS_LOAD;
    }
 }
 
@@ -5482,8 +5482,8 @@ tu_bind_descriptor_sets(struct tu_cmd_buffer *cmd,
       tu_get_descriptors_state(cmd, bind_point);
 
    bool changed =
-      (info->firstSet + info->descriptorSetCount > descriptors_state->max_sets_bound) ||
-      info->dynamicOffsetCount > 0;
+      (info->firstSet + info->descriptorSetCount > descriptors_state->max_sets_bound);
+   bool dyn_changed = false;
    descriptors_state->max_sets_bound =
       MAX2(descriptors_state->max_sets_bound,
            info->firstSet + info->descriptorSetCount);
@@ -5529,13 +5529,20 @@ tu_bind_descriptor_sets(struct tu_cmd_buffer *cmd,
             for (unsigned k = 0; k < binding->array_size; k++, dyn_idx++) {
                assert(dyn_idx < info->dynamicOffsetCount);
                uint32_t offset = info->pDynamicOffsets[dyn_idx];
+               const bool single_desc =
+                  (binding->size == FDL6_TEX_CONST_DWORDS * 4);
+               uint32_t tmp_desc[FDL6_TEX_CONST_DWORDS];
+               uint32_t *out = single_desc ? tmp_desc : dst;
+
                /* Fixed-size copy for the common one-descriptor case, so it
                 * is inlined instead of calling memcpy on every bind.
                 */
-               if (binding->size == FDL6_TEX_CONST_DWORDS * 4)
-                  memcpy(dst, src, FDL6_TEX_CONST_DWORDS * 4);
-               else
-                  memcpy(dst, src, binding->size);
+               if (single_desc) {
+                  memcpy(out, src, FDL6_TEX_CONST_DWORDS * 4);
+               } else {
+                  memcpy(out, src, binding->size);
+                  dyn_changed = true;
+               }
 
                if (binding->type == VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC) {
                   /* Note: we can assume here that the addition won't roll
@@ -5543,10 +5550,10 @@ tu_bind_descriptor_sets(struct tu_cmd_buffer *cmd,
                    */
                   uint64_t va = src[0] | (static_cast<uint64_t>(src[1]) << 32);
                   va += offset;
-                  dst[0] = va;
-                  dst[1] = va >> 32;
+                  out[0] = va;
+                  out[1] = va >> 32;
                } else {
-                  uint32_t *dst_desc = dst;
+                  uint32_t *dst_desc = out;
                   for (unsigned i = 0;
                        i < binding->size / (4 * FDL6_TEX_CONST_DWORDS);
                        i++, dst_desc += FDL6_TEX_CONST_DWORDS) {
@@ -5597,6 +5604,11 @@ tu_bind_descriptor_sets(struct tu_cmd_buffer *cmd,
                   }
                }
 
+               if (single_desc && memcmp(dst, tmp_desc, FDL6_TEX_CONST_DWORDS * 4)) {
+                  memcpy(dst, tmp_desc, FDL6_TEX_CONST_DWORDS * 4);
+                  dyn_changed = true;
+               }
+
                dst += binding->size / 4;
                src += binding->size / 4;
             }
@@ -5609,13 +5621,18 @@ tu_bind_descriptor_sets(struct tu_cmd_buffer *cmd,
    assert(dyn_idx == info->dynamicOffsetCount);
 
    if (info->dynamicOffsetCount) {
-      descriptors_state->max_dynamic_offset_size =
-         MAX2(descriptors_state->max_dynamic_offset_size, dynamic_offset_offset);
+      if (dynamic_offset_offset > descriptors_state->max_dynamic_offset_size) {
+         descriptors_state->max_dynamic_offset_size = dynamic_offset_offset;
+         dyn_changed = true;
+      }
 
-      int reserved_set_idx = cmd->device->physical_device->reserved_set_idx;
-      assert(reserved_set_idx >= 0); /* reserved set must be bound */
-      /* Upload the CPU snapshot once the next draw or dispatch needs it. */
-      descriptors_state->set_iova[reserved_set_idx] = 0;
+      if (dyn_changed) {
+         int reserved_set_idx = cmd->device->physical_device->reserved_set_idx;
+         assert(reserved_set_idx >= 0); /* reserved set must be bound */
+         /* Upload the CPU snapshot once the next draw or dispatch needs it. */
+         descriptors_state->set_iova[reserved_set_idx] = 0;
+         changed = true;
+      }
    }
 
    if (changed) {
@@ -6355,7 +6372,7 @@ tu_CmdBindPipeline(VkCommandBuffer commandBuffer,
 
    struct tu_graphics_pipeline *gfx_pipeline = tu_pipeline_to_graphics(pipeline);
    if (!ak_same_pipeline) {
-      cmd->state.dirty |= TU_CMD_DIRTY_DESC_SETS | TU_CMD_DIRTY_SHADER_CONSTS |
+      cmd->state.dirty |= TU_CMD_DIRTY_SHADER_CONSTS |
                           TU_CMD_DIRTY_VS_PARAMS | TU_CMD_DIRTY_PROGRAM;
    }
 
@@ -6414,11 +6431,17 @@ tu_CmdBindPipeline(VkCommandBuffer commandBuffer,
       SAME_STATE(prev_program->fs_state, pipeline->program.fs_state) &&
       SAME_STATE(prev_program->vpc_state, pipeline->program.vpc_state) &&
       SAME_STATE(cmd->state.prim_order_gmem, pipeline->prim_order.state_gmem);
+   const bool load_state_changed =
+      !SAME_STATE(cmd->state.load_state, pipeline->load_state);
 #undef SAME_STATE
 
    cmd->state.program = &pipeline->program;
 
    cmd->state.load_state = pipeline->load_state;
+   if (mesh_mode_changed)
+      cmd->state.dirty |= TU_CMD_DIRTY_DESC_SETS | TU_CMD_DIRTY_DESC_SETS_LOAD;
+   else if (load_state_changed)
+      cmd->state.dirty |= TU_CMD_DIRTY_DESC_SETS_LOAD;
    cmd->state.prim_order_gmem = pipeline->prim_order.state_gmem;
    cmd->state.pipeline_sysmem_single_prim_mode = pipeline->prim_order.sysmem_single_prim_mode;
    cmd->state.pipeline_has_tess = pipeline->active_stages & VK_SHADER_STAGE_TESSELLATION_CONTROL_BIT;
@@ -9353,14 +9376,16 @@ tu_emit_fdm_params(struct tu_cmd_buffer *cmd,
    }
 }
 
-static void
+static bool
 tu6_emit_fs_params(struct tu_cmd_buffer *cmd)
 {
    uint32_t offset = fs_params_offset(cmd);
 
    if (offset == 0) {
+      bool was_set = cmd->state.fs_params.size != 0 ||
+                     cmd->state.fs_params.iova != 0;
       cmd->state.fs_params = (struct tu_draw_state) {};
-      return;
+      return was_set;
    }
 
    struct tu_shader *fs = cmd->state.shaders[MESA_SHADER_FRAGMENT];
@@ -9375,7 +9400,7 @@ tu6_emit_fs_params(struct tu_cmd_buffer *cmd)
    if (result != VK_SUCCESS) {
       tu_cs_set_writeable(&cmd->sub_cs, false);
       vk_command_buffer_set_error(&cmd->vk, result);
-      return;
+      return true;
    }
 
    tu_cs_emit_pkt7(&cs, CP_LOAD_STATE6_FRAG, 3 + 4 * num_units);
@@ -9393,17 +9418,20 @@ tu6_emit_fs_params(struct tu_cmd_buffer *cmd)
 
    if (fs->fs.has_fdm)
       tu_cs_set_writeable(&cmd->sub_cs, false);
+   return true;
 }
 
-static void
+static bool
 tu7_emit_fs_params(struct tu_cmd_buffer *cmd)
 {
    struct tu_shader *fs = cmd->state.shaders[MESA_SHADER_FRAGMENT];
 
    int ubo_offset = fs->const_state.fdm_ubo.idx;
    if (ubo_offset < 0) {
+      bool was_set = cmd->state.fs_params.size != 0 ||
+                     cmd->state.fs_params.iova != 0;
       cmd->state.fs_params = (struct tu_draw_state) {};
-      return;
+      return was_set;
    }
 
    unsigned num_units = DIV_ROUND_UP(fs->const_state.fdm_ubo.size, 4);
@@ -9417,7 +9445,7 @@ tu7_emit_fs_params(struct tu_cmd_buffer *cmd)
    if (result != VK_SUCCESS) {
       tu_cs_set_writeable(&cmd->sub_cs, false);
       vk_command_buffer_set_error(&cmd->vk, result);
-      return;
+      return true;
    }
 
    tu_emit_fdm_params(cmd, &cs, fs, num_units);
@@ -9430,7 +9458,7 @@ tu7_emit_fs_params(struct tu_cmd_buffer *cmd)
    result = tu_cs_begin_sub_stream(&cmd->sub_cs, 6, &cs);
    if (result != VK_SUCCESS) {
       vk_command_buffer_set_error(&cmd->vk, result);
-      return;
+      return true;
    }
 
    tu_cs_emit_pkt7(&cs, CP_LOAD_STATE6_FRAG, 5);
@@ -9447,15 +9475,16 @@ tu7_emit_fs_params(struct tu_cmd_buffer *cmd)
                  static_cast<uint64_t>(A6XX_UBO_1_SIZE(num_units)) << 32);
 
    cmd->state.fs_params = tu_cs_end_draw_state(&cmd->sub_cs, &cs);
+   return true;
 }
 
-static void
+static bool
 tu_emit_fs_params(struct tu_cmd_buffer *cmd)
 {
    if (cmd->device->compiler->info->props.load_shader_consts_via_preamble)
-      tu7_emit_fs_params(cmd);
+      return tu7_emit_fs_params(cmd);
    else
-      tu6_emit_fs_params(cmd);
+      return tu6_emit_fs_params(cmd);
 }
 
 template<chip CHIP>
@@ -9745,8 +9774,7 @@ tu6_draw_common(struct tu_cmd_buffer *cmd,
        BITSET_TEST(cmd->vk.dynamic_graphics_state.dirty,
                    MESA_VK_DYNAMIC_MS_ALPHA_TO_COVERAGE_ENABLE) ||
        (cmd->state.dirty & (TU_CMD_DIRTY_PROGRAM | TU_CMD_DIRTY_FDM))) {
-      tu_emit_fs_params(cmd);
-      dirty_fs_params = true;
+      dirty_fs_params = tu_emit_fs_params(cmd);
    }
 
    /* for the first draw in a renderpass, re-emit all the draw states
@@ -9793,7 +9821,8 @@ tu6_draw_common(struct tu_cmd_buffer *cmd,
       uint32_t draw_state_count =
          util_bitcount(dynamic_draw_state_dirty) +
          (dirty_shader_consts ? 1 : 0) +
-         ((dirty & TU_CMD_DIRTY_DESC_SETS) ? 2 : 0) +
+         ((dirty & TU_CMD_DIRTY_DESC_SETS) ? 1 : 0) +
+         ((dirty & TU_CMD_DIRTY_DESC_SETS_LOAD) ? 1 : 0) +
          ((dirty & TU_CMD_DIRTY_VERTEX_BUFFERS) ? 1 : 0) +
          ((dirty & TU_CMD_DIRTY_VS_PARAMS) ? 1 : 0) +
          (dirty_fs_params ? 1 : 0) +
@@ -9804,10 +9833,10 @@ tu6_draw_common(struct tu_cmd_buffer *cmd,
 
       if (dirty_shader_consts)
          tu_cs_emit_draw_state(cs, TU_DRAW_STATE_CONST, cmd->state.shader_const);
-      if (dirty & TU_CMD_DIRTY_DESC_SETS) {
+      if (dirty & TU_CMD_DIRTY_DESC_SETS)
          tu_cs_emit_draw_state(cs, TU_DRAW_STATE_DESC_SETS, cmd->state.desc_sets);
+      if (dirty & TU_CMD_DIRTY_DESC_SETS_LOAD)
          tu_cs_emit_draw_state(cs, TU_DRAW_STATE_DESC_SETS_LOAD, cmd->state.load_state);
-      }
       if (dirty & TU_CMD_DIRTY_VERTEX_BUFFERS)
          tu_cs_emit_draw_state(cs, TU_DRAW_STATE_VB, cmd->state.vertex_buffers);
       u_foreach_bit (i, dynamic_draw_state_dirty) {
@@ -11424,7 +11453,7 @@ tu_dispatch(struct tu_cmd_buffer *cmd,
 
    cmd->state.dirty &= ~TU_CMD_DIRTY_COMPUTE_DESC_SETS;
    if (CHIP == A8XX && cmd->state.shaders[MESA_SHADER_MESH])
-      cmd->state.dirty |= TU_CMD_DIRTY_DESC_SETS | TU_CMD_DIRTY_SHADER_CONSTS;
+      cmd->state.dirty |= TU_CMD_DIRTY_DESC_SETS | TU_CMD_DIRTY_DESC_SETS_LOAD | TU_CMD_DIRTY_SHADER_CONSTS;
 
    tu_set_render_mode<CHIP>(cs, {RM6_COMPUTE});
 
