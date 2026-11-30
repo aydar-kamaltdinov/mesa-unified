@@ -62,8 +62,13 @@ compute_block_liveness(struct ir3_liveness *live, struct ir3_block *block,
       /* AK: nothing flows out of a halting block into its successor. */
       if (pred->halt)
          continue;
+      /* Since we iterate blocks in reverse order, updating a predecessor with
+       * pred->index < block->index will be picked up later in this same pass.
+       * Only back-edges (pred->index >= block->index) require another pass.
+       */
+      const bool is_backedge = pred->index >= block->index;
       for (unsigned j = 0; j < bitset_words; j++) {
-         if (tmp_live[j] & ~live->live_out[pred->index][j])
+         if (is_backedge && (tmp_live[j] & ~live->live_out[pred->index][j]))
             progress = true;
          live->live_out[pred->index][j] |= tmp_live[j];
       }
@@ -78,7 +83,8 @@ compute_block_liveness(struct ir3_liveness *live, struct ir3_block *block,
             continue;
          unsigned name = phi->srcs[i]->def->name;
          if (!BITSET_TEST(live->live_out[pred->index], name)) {
-            progress = true;
+            if (is_backedge)
+               progress = true;
             BITSET_SET(live->live_out[pred->index], name);
          }
       }
@@ -86,13 +92,15 @@ compute_block_liveness(struct ir3_liveness *live, struct ir3_block *block,
 
    for (unsigned i = 0; i < block->physical_predecessors_count; i++) {
       const struct ir3_block *pred = block->physical_predecessors[i];
+      const bool is_backedge = pred->index >= block->index;
       unsigned name;
       BITSET_FOREACH_SET (name, tmp_live, live->definitions_count) {
          struct ir3_register *reg = live->definitions[name];
          if (!(reg->flags & IR3_REG_SHARED))
             continue;
          if (!BITSET_TEST(live->live_out[pred->index], name)) {
-            progress = true;
+            if (is_backedge)
+               progress = true;
             BITSET_SET(live->live_out[pred->index], name);
          }
       }
@@ -130,13 +138,11 @@ ir3_calc_liveness_for(void *mem_ctx, struct ir3 *ir, reg_filter_cb filter_src,
    BITSET_WORD *tmp_live = ralloc_array(live, BITSET_WORD, bitset_words);
    live->live_in = ralloc_array(live, BITSET_WORD *, block_count);
    live->live_out = ralloc_array(live, BITSET_WORD *, block_count);
-   unsigned i = 0;
-   foreach_block (block, &ir->block_list) {
-      block->index = i++;
-      live->live_in[block->index] =
-         rzalloc_array(live, BITSET_WORD, bitset_words);
-      live->live_out[block->index] =
-         rzalloc_array(live, BITSET_WORD, bitset_words);
+   BITSET_WORD *bitsets =
+      rzalloc_array(live, BITSET_WORD, 2 * block_count * bitset_words);
+   for (unsigned i = 0; i < block_count; i++) {
+      live->live_in[i] = bitsets + (2 * i) * bitset_words;
+      live->live_out[i] = bitsets + (2 * i + 1) * bitset_words;
    }
 
    bool progress = true;

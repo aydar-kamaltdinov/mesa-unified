@@ -999,28 +999,22 @@ legalize_block(struct ir3_legalize_ctx *ctx, struct ir3_block *block)
 static bool
 apply_fine_deriv_macro(struct ir3_legalize_ctx *ctx, struct ir3_block *block)
 {
-   struct list_head instr_list;
+   bool progress = false;
 
-   /* remove all the instructions from the list, we'll be adding
-    * them back in as we go
-    */
-   list_replace(&block->instr_list, &instr_list);
-   list_inithead(&block->instr_list);
-
-   foreach_instr_safe (n, &instr_list) {
-      list_addtail(&n->node, &block->instr_list);
-
+   foreach_instr_safe (n, &block->instr_list) {
       if (n->opc == OPC_DSXPP_MACRO || n->opc == OPC_DSYPP_MACRO) {
          n->opc = (n->opc == OPC_DSXPP_MACRO) ? OPC_DSXPP_1 : OPC_DSYPP_1;
 
          struct ir3_instruction *op_p = ir3_instr_clone(n);
          op_p->flags = IR3_INSTR_P;
+         ir3_instr_move_after(op_p, n);
 
          ctx->so->need_full_quad = true;
+         progress = true;
       }
    }
 
-   return true;
+   return progress;
 }
 
 static void

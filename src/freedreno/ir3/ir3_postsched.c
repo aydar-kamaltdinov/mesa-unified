@@ -566,11 +566,10 @@ calculate_reverse_deps(struct ir3_postsched_ctx *ctx)
 }
 
 static void
-sched_node_init(struct ir3_postsched_ctx *ctx, struct ir3_instruction *instr)
+sched_node_init_ptr(struct ir3_postsched_ctx *ctx,
+                    struct ir3_postsched_node *n,
+                    struct ir3_instruction *instr)
 {
-   struct ir3_postsched_node *n =
-      rzalloc(ctx->mem_ctx, struct ir3_postsched_node);
-
    dag_init_node(ctx->dag, &n->dag);
 
    n->instr = instr;
@@ -612,8 +611,14 @@ sched_dag_init(struct ir3_postsched_ctx *ctx)
 {
    ctx->dag = dag_create(ctx->mem_ctx);
 
-   foreach_instr (instr, &ctx->unscheduled_list)
-      sched_node_init(ctx, instr);
+   unsigned count = list_length(&ctx->unscheduled_list);
+   if (count > 0) {
+      struct ir3_postsched_node *nodes =
+         rzalloc_array(ctx->dag, struct ir3_postsched_node, count);
+      unsigned idx = 0;
+      foreach_instr (instr, &ctx->unscheduled_list)
+         sched_node_init_ptr(ctx, &nodes[idx++], instr);
+   }
 
    calculate_forward_deps(ctx);
    calculate_reverse_deps(ctx);
@@ -624,14 +629,14 @@ sched_dag_init(struct ir3_postsched_ctx *ctx)
     * extra dependency on them for tex/mem instructions
     */
    struct util_dynarray kills;
-   util_dynarray_init(&kills, ctx->mem_ctx);
+   util_dynarray_init(&kills, ctx->dag);
 
    /* The last bary.f with the (ei) flag must be scheduled before any kills,
     * or the hw gets angry. Keep track of inputs here so we can add the
     * false dep on the kill instruction.
     */
    struct util_dynarray inputs;
-   util_dynarray_init(&inputs, ctx->mem_ctx);
+   util_dynarray_init(&inputs, ctx->dag);
 
    /*
     * Normal srcs won't be in SSA at this point, those are dealt with in
@@ -688,6 +693,7 @@ sched_dag_init(struct ir3_postsched_ctx *ctx)
 static void
 sched_dag_destroy(struct ir3_postsched_ctx *ctx)
 {
+   ralloc_free(ctx->dag);
    ctx->dag = NULL;
 }
 

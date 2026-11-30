@@ -1045,14 +1045,20 @@ choose_instr(struct ir3_sched_ctx *ctx, struct ir3_sched_notes *notes)
 }
 
 static void
-sched_node_init(struct ir3_sched_ctx *ctx, struct ir3_instruction *instr)
+sched_node_init_ptr(struct ir3_sched_ctx *ctx, struct ir3_sched_node *n,
+                    struct ir3_instruction *instr)
 {
-   struct ir3_sched_node *n = rzalloc(ctx->dag, struct ir3_sched_node);
-
    dag_init_node(ctx->dag, &n->dag);
 
    n->instr = instr;
    instr->data = n;
+}
+
+static void
+sched_node_init(struct ir3_sched_ctx *ctx, struct ir3_instruction *instr)
+{
+   struct ir3_sched_node *n = rzalloc(ctx->dag, struct ir3_sched_node);
+   sched_node_init_ptr(ctx, n, instr);
 }
 
 static void
@@ -1196,8 +1202,14 @@ sched_dag_init(struct ir3_sched_ctx *ctx)
 {
    ctx->dag = dag_create(ctx);
 
-   foreach_instr (instr, &ctx->unscheduled_list)
-      sched_node_init(ctx, instr);
+   unsigned count = list_length(&ctx->unscheduled_list);
+   if (count > 0) {
+      struct ir3_sched_node *nodes =
+         rzalloc_array(ctx->dag, struct ir3_sched_node, count);
+      unsigned idx = 0;
+      foreach_instr (instr, &ctx->unscheduled_list)
+         sched_node_init_ptr(ctx, &nodes[idx++], instr);
+   }
 
 #ifndef NDEBUG
    dag_validate(ctx->dag, sched_dag_validate_cb, NULL);
