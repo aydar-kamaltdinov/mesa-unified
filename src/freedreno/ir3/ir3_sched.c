@@ -1404,10 +1404,15 @@ static void
 add_barrier_deps(struct ir3_block *block, struct ir3_instruction *instr)
 {
    struct list_head *prev = instr->node.prev;
-   struct list_head *next = instr->node.next;
+   const bool array_only =
+      !(instr->barrier_class & ~(IR3_BARRIER_ARRAY_R | IR3_BARRIER_ARRAY_W));
+   const unsigned array_id = array_only ? get_array_id(instr) : 0;
 
-   /* add dependencies on previous instructions that must be scheduled
-    * prior to the current instruction
+   /* Add dependencies on previous instructions that must be scheduled prior
+    * to the current instruction.  Since ir3_sched_add_deps() visits every
+    * instruction with barrier_class != 0 in order, a backward-only walk
+    * covers every conflicting pair (ni, instr) once without redundant
+    * forward walks or duplicate ir3_instr_add_dep() scans.
     */
    while (prev != &block->instr_list) {
       struct ir3_instruction *pi =
@@ -1419,33 +1424,14 @@ add_barrier_deps(struct ir3_block *block, struct ir3_instruction *instr)
          continue;
 
       if (instr->barrier_class == pi->barrier_class) {
+         if (array_only && get_array_id(pi) != array_id)
+            continue;
          ir3_instr_add_dep(instr, pi);
          break;
       }
 
       if (depends_on(instr, pi))
          ir3_instr_add_dep(instr, pi);
-   }
-
-   /* add dependencies on this instruction to following instructions
-    * that must be scheduled after the current instruction:
-    */
-   while (next != &block->instr_list) {
-      struct ir3_instruction *ni =
-         list_entry(next, struct ir3_instruction, node);
-
-      next = next->next;
-
-      if (is_meta(ni))
-         continue;
-
-      if (instr->barrier_class == ni->barrier_class) {
-         ir3_instr_add_dep(ni, instr);
-         break;
-      }
-
-      if (depends_on(ni, instr))
-         ir3_instr_add_dep(ni, instr);
    }
 }
 

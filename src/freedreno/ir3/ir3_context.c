@@ -72,10 +72,6 @@ ir3_context_init(struct ir3_compiler *compiler, struct ir3_shader *shader,
 
    ctx->compiler = compiler;
    ctx->so = so;
-   ctx->def_ht =
-      _mesa_hash_table_create(ctx, _mesa_hash_pointer, _mesa_key_pointer_equal);
-   ctx->block_ht =
-      _mesa_hash_table_create(ctx, _mesa_hash_pointer, _mesa_key_pointer_equal);
 
    /* TODO: maybe generate some sort of bitmask of what key
     * lowers vs what shader has (ie. no need to lower
@@ -237,6 +233,15 @@ ir3_context_init(struct ir3_compiler *compiler, struct ir3_shader *shader,
 
    ir3_ibo_mapping_init(&so->image_mapping, ctx->s->info.num_textures);
 
+   nir_function_impl *fxn = nir_shader_get_entrypoint(ctx->s);
+   nir_index_ssa_defs(fxn);
+   nir_metadata_require(fxn, nir_metadata_block_index);
+   ctx->defs_count = fxn->ssa_alloc;
+   ctx->defs = rzalloc_array(ctx, struct ir3_instruction **, ctx->defs_count);
+   ctx->def_lin_ctx = linear_context(ctx);
+   ctx->blocks_count = fxn->num_blocks + 1;
+   ctx->blocks = rzalloc_array(ctx, struct ir3_block *, ctx->blocks_count);
+
    return ctx;
 }
 
@@ -251,14 +256,15 @@ ir3_context_free(struct ir3_context *ctx)
  */
 
 /* allocate a n element value array (to be populated by caller) and
- * insert in def_ht
+ * store in ctx->defs indexed by dst->index
  */
 struct ir3_instruction **
 ir3_get_dst_ssa(struct ir3_context *ctx, nir_def *dst, unsigned n)
 {
+   compile_assert(ctx, dst->index < ctx->defs_count);
    struct ir3_instruction **value =
-      ralloc_array(ctx->def_ht, struct ir3_instruction *, n);
-   _mesa_hash_table_insert(ctx->def_ht, dst, value);
+      linear_alloc_array(ctx->def_lin_ctx, struct ir3_instruction *, n);
+   ctx->defs[dst->index] = value;
    return value;
 }
 
@@ -277,10 +283,10 @@ ir3_get_def(struct ir3_context *ctx, nir_def *def, unsigned n)
 struct ir3_instruction *const *
 ir3_get_src_maybe_shared(struct ir3_context *ctx, nir_src *src)
 {
-   struct hash_entry *entry;
-   entry = _mesa_hash_table_search(ctx->def_ht, src->ssa);
-   compile_assert(ctx, entry);
-   return entry->data;
+   compile_assert(ctx, src->ssa->index < ctx->defs_count);
+   struct ir3_instruction **value = ctx->defs[src->ssa->index];
+   compile_assert(ctx, value);
+   return value;
 }
 
 static struct ir3_instruction *

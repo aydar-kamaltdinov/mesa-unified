@@ -4679,16 +4679,14 @@ emit_instr(struct ir3_context *ctx, nir_instr *instr)
 static struct ir3_block *
 get_block(struct ir3_context *ctx, const nir_block *nblock)
 {
-   struct ir3_block *block;
-   struct hash_entry *hentry;
-
-   hentry = _mesa_hash_table_search(ctx->block_ht, nblock);
-   if (hentry)
-      return hentry->data;
+   assert(nblock->index < ctx->blocks_count);
+   struct ir3_block *block = ctx->blocks[nblock->index];
+   if (block)
+      return block;
 
    block = ir3_block_create(ctx->ir);
    block->nblock = nblock;
-   _mesa_hash_table_insert(ctx->block_ht, nblock, block);
+   ctx->blocks[nblock->index] = block;
 
    return block;
 }
@@ -6580,18 +6578,36 @@ ir3_compile_shader_nir(struct ir3_compiler *compiler,
    bool has_mesh_fs_bases = so->type == MESA_SHADER_FRAGMENT &&
       (mesh_fs->primitive_base || mesh_fs->layer_viewport_base);
 
+   /* Track per-pass convergence so passes that made no progress are skipped
+    * until another pass modifies the IR (avoids a full redundant final sweep).
+    */
+   unsigned changes = 0;
+   unsigned clean_at[6] = { ~0u, ~0u, ~0u, ~0u, ~0u, ~0u };
+#define IR3_LOOP_PASS(slot, pass, ...)                                         \
+   do {                                                                        \
+      if (clean_at[slot] != changes) {                                         \
+         if (IR3_PASS(ir, pass, ##__VA_ARGS__)) {                              \
+            progress = true;                                                   \
+            changes++;                                                         \
+         } else {                                                              \
+            clean_at[slot] = changes;                                          \
+         }                                                                     \
+      }                                                                        \
+   } while (0)
+
    do {
       progress = false;
 
       /* the folding doesn't seem to work reliably on a4xx */
       if (ctx->compiler->gen != 4)
-         progress |= IR3_PASS(ir, ir3_cf, so);
-      progress |= IR3_PASS(ir, ir3_cp, so, !has_mesh_fs_bases);
-      progress |= IR3_PASS(ir, ir3_cse);
-      progress |= IR3_PASS(ir, ir3_dce, so);
-      progress |= IR3_PASS(ir, ir3_opt_predicates, so);
-      progress |= IR3_PASS(ir, ir3_shared_fold);
+         IR3_LOOP_PASS(0, ir3_cf, so);
+      IR3_LOOP_PASS(1, ir3_cp, so, !has_mesh_fs_bases);
+      IR3_LOOP_PASS(2, ir3_cse);
+      IR3_LOOP_PASS(3, ir3_dce, so);
+      IR3_LOOP_PASS(4, ir3_opt_predicates, so);
+      IR3_LOOP_PASS(5, ir3_shared_fold);
    } while (progress);
+#undef IR3_LOOP_PASS
 
    progress = IR3_PASS(ir, ir3_create_alias_tex_regs);
    if (!has_mesh_fs_bases) {

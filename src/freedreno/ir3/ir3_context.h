@@ -89,8 +89,10 @@ struct ir3_context {
 
    struct ir3_instruction *frag_shading_rate;
 
-   /* mapping from nir_register to defining instruction: */
-   struct hash_table *def_ht;
+   /* mapping from nir_def->index to defining instruction array: */
+   struct ir3_instruction ***defs;
+   unsigned defs_count;
+   linear_ctx *def_lin_ctx;
 
    unsigned num_arrays;
 
@@ -116,10 +118,11 @@ struct ir3_context {
    struct ir3_instruction **last_dst;
    unsigned last_dst_n;
 
-   /* maps nir_block to ir3_block, mostly for the purposes of
+   /* maps nir_block->index to ir3_block, mostly for the purposes of
     * figuring out the blocks successors
     */
-   struct hash_table *block_ht;
+   struct ir3_block **blocks;
+   unsigned blocks_count;
 
    /* maps nir_block at the top of a loop to ir3_block collecting continue
     * edges.

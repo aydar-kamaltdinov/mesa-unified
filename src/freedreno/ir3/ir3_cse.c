@@ -128,9 +128,12 @@ cmp_func(const void *data1, const void *data2)
 bool
 ir3_cse(struct ir3 *ir)
 {
-   struct set *instr_set = _mesa_set_create(NULL, hash_instr, cmp_func);
+   struct set *instr_set = NULL;
+   bool any_found = false;
+
    foreach_block (block, &ir->block_list) {
-      _mesa_set_clear(instr_set, NULL);
+      if (instr_set && instr_set->entries > 0)
+         _mesa_set_clear(instr_set, NULL);
 
       foreach_instr (instr, &block->instr_list) {
          instr->data = NULL;
@@ -138,13 +141,24 @@ ir3_cse(struct ir3 *ir)
          if (!instr_can_cse(instr))
             continue;
 
+         if (!instr_set)
+            instr_set = _mesa_set_create(NULL, hash_instr, cmp_func);
+
          bool found;
          struct set_entry *entry =
             _mesa_set_search_or_add(instr_set, instr, &found);
-         if (found)
+         if (found) {
             instr->data = (void *)entry->key;
+            any_found = true;
+         }
       }
    }
+
+   if (instr_set)
+      _mesa_set_destroy(instr_set, NULL);
+
+   if (!any_found)
+      return false;
 
    bool progress = false;
    foreach_block (block, &ir->block_list) {
@@ -160,6 +174,5 @@ ir3_cse(struct ir3 *ir)
       }
    }
 
-   _mesa_set_destroy(instr_set, NULL);
    return progress;
 }
